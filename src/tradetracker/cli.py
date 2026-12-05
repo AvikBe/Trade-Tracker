@@ -381,6 +381,30 @@ def cmd_skill_study(args, settings):
           f"wrote {Path(args.out) / 'report.md'}")
 
 
+def cmd_cfo_stake_study(args, settings):
+    """CFO boost, stake size and an avoid filter on the two-input score."""
+    import pickle
+
+    from .backtest import events
+    from .backtest import prices as bt_prices
+    from .scoring import cfo_stake_run
+
+    cache = Path(args.cache) if args.cache else None
+    if cache and cache.exists():
+        results, sigs, evs = pickle.loads(cache.read_bytes())
+        source = bt_prices.open_source(args.prices, None)
+    else:
+        with db.connect(settings.database_url) as conn:
+            source, results, sigs, _ = _scoring_inputs(args, conn)
+            evs, _ = events.load_events(conn)
+        if cache:
+            cache.write_bytes(pickle.dumps((results, sigs, evs)))
+    s = cfo_stake_run.run(results, sigs, evs, source, Path(args.out),
+                          shuffle_draws=args.shuffles, gate_draws=args.gates)
+    print(f"{len(results)} buy events, {s['pool_rows']} shown with the cap floor; "
+          f"wrote {Path(args.out) / 'report.md'}")
+
+
 def cmd_rank(args, settings):
     from .scoring import model, rank
 
@@ -544,6 +568,17 @@ def main(argv: list[str] | None = None) -> int:
     ml.add_argument("--placebos", type=int, default=20, help="shuffled-label walk-forwards")
     ml.add_argument("--quick", action="store_true", help="the primary setup only")
     ml.set_defaults(fn=cmd_ml_study)
+
+    cs = sub.add_parser("cfo-stake-study", help="CFO boost, buy size vs holdings and an "
+                        "avoid filter on heavy insider selling, on the two-input score")
+    cs.add_argument("--prices", required=True, help="a cache directory (Tiingo layout)")
+    cs.add_argument("--sic", help="issuer SIC CSV (sector benchmarks)")
+    cs.add_argument("--shares", required=True, help="shares outstanding CSV (cap floor)")
+    cs.add_argument("--out", required=True)
+    cs.add_argument("--cache", help="pickle of the loaded events and signals, reused if present")
+    cs.add_argument("--shuffles", type=int, default=40, help="within-year shuffle draws")
+    cs.add_argument("--gates", type=int, default=200, help="random-gate draws")
+    cs.set_defaults(fn=cmd_cfo_stake_study)
 
     sk = sub.add_parser("skill-study", help="insiders whose earlier buys beat SPY: "
                         "point-in-time records on top of the two-input score")

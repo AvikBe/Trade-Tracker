@@ -181,7 +181,7 @@ def test_cli_cap_floor_hedged_run_and_its_cross_check(scored, tmp_path, monkeypa
     summary = json.loads((out / "summary.json").read_text())
     assert summary["config"] == {"name": "cap floor, vol control", "h": 20, "bench": "beta",
                                  "min_cap": 50e6, "vol_target": 0.4, "only_type": None, "skill_filter": None,
-                                 "components": None}
+                                 "components": None, "scale": None, "avoid": None}
     assert "cap >= $50M" in (out / "report.md").read_text()
     path = Path(__file__).parents[1] / "scripts" / "crosscheck_scoring.py"
     spec = importlib.util.spec_from_file_location("crosscheck_scoring", path)
