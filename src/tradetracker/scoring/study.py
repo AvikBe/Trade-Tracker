@@ -61,6 +61,11 @@ class Config:
       fitted on every shown buy, as the paper book's is). "proven" flags only insiders
       with a record (`skill.MIN_EPISODES` known episodes) whose shrunk excess over SPY at
       this hold is above 0; "no losers" drops only insiders whose record is below 0.
+    - `scale`: multiply fitted weights, e.g. (("drawdown", 0.5),) halves the drawdown
+      term in every fold (`M.fit`).
+    - `avoid`: a second gate, from insider selling at the same company before entry
+      (`tradetracker.sell_pressure`): "heavy sells" hides buys where insiders were net
+      sellers into a beaten-down stock, "any sells" any beaten-down discretionary sell.
     """
     name: str = "phase 4"
     h: int = PRIMARY_H
@@ -70,6 +75,8 @@ class Config:
     only_type: str | None = None             # show only "opportunistic" (or "routine") buys
     skill_filter: str | None = None          # "proven" or "no losers" (see `skill_ok`)
     components: tuple[str, ...] | None = None    # None: phase 4's (M.BASE_COMPONENTS)
+    scale: tuple[tuple[str, float], ...] | None = None   # weight multipliers (M.fit)
+    avoid: str | None = None                 # "heavy sells" or "any sells" (`avoid_ok`)
 
     def label(self) -> str:
         parts = [f"{self.h} days", "beta-hedged" if self.bench == "beta" else f"vs {self.bench.upper()}"]
@@ -88,7 +95,17 @@ class Config:
         if self.skill_filter:
             parts.append(f"{self.skill_filter} insiders only" if self.skill_filter == "proven"
                          else "insiders with a losing record hidden")
+        if self.components and ("cfo" in self.components or "stake" in self.components) \
+                and len(self.components) <= 3 and "insider type" not in self.components:
+            parts.append(" + ".join(self.components) + " in Q")
+        if self.scale:
+            parts.append(", ".join(f"{c} weight x{k:g}" for c, k in self.scale))
+        if self.avoid:
+            parts.append(f"skip after {self.avoid} at the company")
         return ", ".join(parts)
+
+    def scale_dict(self) -> dict[str, float] | None:
+        return dict(self.scale) if self.scale else None
 
     def comps(self) -> list[str]:
         return list(self.components or M.BASE_COMPONENTS)
@@ -145,6 +162,30 @@ SKILL_VARIANTS = [
     Config("proven insiders, 20 days, cap floor", h=20, min_cap=50e6,
            components=TWO_INPUTS, skill_filter="proven"),
 ]
+# avik, 2026-12-05, after the correlation study (PR #13): add a CFO boost and buy size
+# vs holdings to the paper-traded score, keep the run-up penalty, and try downweighting
+# the noisy drawdown term and an "avoid" filter on heavy insider selling. Every setup has
+# the $50M floor; each is run at 60 days (the paper book's hold) and 20 days. The setups
+# and the filter rule were fixed before the first run.
+CFO_STAKE = ("drawdown", "cfo", "stake")
+
+
+def cfo_stake_variants(h: int) -> list[Config]:
+    def c(name, **kw):
+        return Config(f"{name}, {h} days", h=h, min_cap=50e6, **kw)
+    return [
+        c("baseline: two inputs", components=TWO_INPUTS),
+        c("+ CFO", components=("drawdown", "cfo")),
+        c("+ stake", components=("drawdown", "stake")),
+        c("+ CFO + stake", components=CFO_STAKE),
+        c("+ CFO + stake, drawdown x0.5", components=CFO_STAKE, scale=(("drawdown", 0.5),)),
+        c("CFO + stake, no drawdown", components=("cfo", "stake")),
+        c("baseline + avoid heavy sells", components=TWO_INPUTS, avoid="heavy sells"),
+        c("+ CFO + stake + avoid heavy sells", components=CFO_STAKE, avoid="heavy sells"),
+    ]
+
+
+CFO_STAKE_VARIANTS = cfo_stake_variants(60) + cfo_stake_variants(20)
 RULE_DRAWDOWN = -0.25      # the fixed rule: at least 25% below the 52-week high ...
 RULE_DRIFT = 0.0           # ... and no rise between the trade and entry
 
@@ -171,6 +212,22 @@ def skill_ok(s: Signals, cfg: Config) -> bool:
     if cfg.skill_filter == "no losers":
         return v is None or v >= 0
     raise ValueError(f"unknown skill filter {cfg.skill_filter!r}")
+
+
+def avoid_ok(s: Signals, cfg: Config) -> bool:
+    if cfg.avoid is None:
+        return True
+    from .. import sell_pressure as SP
+    if cfg.avoid == "heavy sells":
+        return not SP.heavy(s)
+    if cfg.avoid == "any sells":
+        return not SP.any_dd(s)
+    raise ValueError(f"unknown avoid filter {cfg.avoid!r}")
+
+
+def gate_ok(s: Signals, cfg: Config) -> bool:
+    """Every gate applied after scoring: the skill filter and the avoid filter."""
+    return skill_ok(s, cfg) and avoid_ok(s, cfg)
 
 
 def shown(x: Result, s: Signals, cfg: Config = PHASE4) -> bool:
@@ -239,13 +296,13 @@ def walk_forward(results: list[Result], signals: list[Signals], h: int | None = 
         if len(ys) < 500:
             continue
         m = M.fit(ss, ys, label=f"before {y}", components=components or cfg.comps(),
-                  beta=beta)
+                  beta=beta, scale=cfg.scale_dict() if components is None else None)
         test = []
         for x, s in pool:
             if x.outcome.entry.year == y:
                 sc = m.score(s)
                 test.append(Scored(x, s, sc, m.quality(s), y,
-                                   sc >= m.threshold and skill_ok(s, cfg)))
+                                   sc >= m.threshold and gate_ok(s, cfg)))
         folds.append(Fold(y, m, len(ys), dedupe(test)))
     return folds
 
@@ -770,7 +827,7 @@ def fit_final(results, signals, h: int | None = None, half_life: float | None = 
         cfg = replace(cfg, h=h)
     pool = [(x, s) for x, s in zip(results, signals) if shown(x, s, cfg)]
     _, ss, ys = training_set(pool, cfg.h, date.max, cfg.bench)
-    m = M.fit(ss, ys, label="all years", components=cfg.comps())
+    m = M.fit(ss, ys, label="all years", components=cfg.comps(), scale=cfg.scale_dict())
     if half_life:
         m.half_life = half_life
     return m

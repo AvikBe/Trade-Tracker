@@ -332,8 +332,8 @@ def test_model_cutoff_is_the_deep_drawdown_bucket():
 
 # ---------------------------------------------------------------- brokers
 
-def alpaca(handler):
-    return B.AlpacaPaper("k", "s", transport=httpx.MockTransport(handler))
+def alpaca(handler, **kw):
+    return B.AlpacaPaper("k", "s", transport=httpx.MockTransport(handler), **kw)
 
 
 def test_alpaca_refuses_live_urls_and_missing_keys(monkeypatch):
@@ -405,10 +405,11 @@ def test_alpaca_submit_sends_a_paper_market_order():
             return httpx.Response(404, json={"message": "not found"})
         body = json.loads(req.content)
         assert body == {"symbol": "IMSR", "qty": "1607", "side": "buy", "type": "market",
-                        "time_in_force": "opg", "client_order_id": "tt-2026-10-14-IMSR-buy"}
-        return httpx.Response(200, json=order_json(body["client_order_id"]))
+                        "time_in_force": "day", "client_order_id": "tt-2026-10-14-IMSR-buy"}
+        return httpx.Response(200, json=order_json(body["client_order_id"], tif="day"))
     f = alpaca(handler).submit("IMSR", 1607, "buy", "opg", "tt-2026-10-14-IMSR-buy", date(2026, 10, 14))
-    assert f.status == "accepted" and f.broker_id == "oid-tt-2026-10-14-IMSR-buy" and f.tif == "opg"
+    assert f.status == "accepted" and f.broker_id == "oid-tt-2026-10-14-IMSR-buy" and f.tif == "day"
+    assert f.note == B.PAPER_OPG_NOTE
     assert [r.method for r in seen] == ["GET", "POST"]
     assert seen[0].url.path == "/v2/orders:by_client_order_id"
 
@@ -432,10 +433,42 @@ def test_alpaca_auction_refused_falls_back_to_day():
         if body["time_in_force"] == "opg":
             return httpx.Response(422, json={"message": "opg orders must be submitted before 9:28"})
         return httpx.Response(200, json=order_json(body["client_order_id"], tif="day"))
-    f = alpaca(handler).submit("X", 5, "buy", "opg", "cid", date(2026, 10, 14))
+    f = alpaca(handler, open_as_day=False).submit("X", 5, "buy", "opg", "cid", date(2026, 10, 14))
     assert [p["time_in_force"] for p in posts] == ["opg", "day"]
     assert posts[1]["client_order_id"] == "cid-day"
     assert f.tif == "day" and "opg refused" in f.note and f.status == "accepted"
+
+
+def test_alpaca_paper_entries_go_as_day_orders_and_exits_stay_cls():
+    """2026-11-09: Alpaca paper let both opg buys expire unfilled at 9:31 ET. Entries now
+    go as market day orders sent before the open; closing-auction sells are unchanged."""
+    posts = []
+
+    def handler(req):
+        if req.method == "GET":
+            return httpx.Response(404, json={})
+        body = json.loads(req.content)
+        posts.append(body)
+        return httpx.Response(200, json=order_json(body["client_order_id"], tif=body["time_in_force"]))
+    a = alpaca(handler)
+    buy = a.submit("X", 5, "buy", "opg", "tt-2026-11-10-X-buy", date(2026, 11, 10))
+    sell = a.submit("Y", 7, "sell", "cls", "tt-2026-11-10-Y-sell", date(2026, 11, 10))
+    assert [(p["time_in_force"], p["client_order_id"]) for p in posts] == [
+        ("day", "tt-2026-11-10-X-buy"), ("cls", "tt-2026-11-10-Y-sell")]
+    assert buy.tif == "day" and "expire" in buy.note
+    assert sell.tif == "cls" and sell.note == ""
+
+
+def test_alpaca_refresh_prefers_the_day_resend():
+    """An opg order canceled by hand and resent as '<id>-day': the resend is the live one."""
+    def handler(req):
+        cid = req.url.params["client_order_id"]
+        if cid == "cid":
+            return httpx.Response(200, json=order_json(cid, status="canceled"))
+        return httpx.Response(200, json=order_json(cid, status="filled", tif="day", filled_qty="5",
+                                                   price="2.5", filled_at="2026-11-10T14:30:01Z"))
+    f = alpaca(handler).refresh("cid")
+    assert f.status == "filled" and f.tif == "day" and f.filled_qty == 5
 
 
 def test_alpaca_rejection_and_lookups():
@@ -767,6 +800,9 @@ class ScriptedBroker:
     def equity(self):
         return 50_000.0
 
+    def cash(self):
+        return 50_000.0
+
     def tradable(self, s):
         return self.tradable_
 
@@ -969,9 +1005,10 @@ def test_fresh_book_records_40_slots_without_a_note(tmp_path):
     assert "40 slots of 1/40 of equity" in R.render(st, b.prices, entry, 100_000)
 
 
-def test_full_20_slot_book_grows_to_40(tmp_path):
-    """The dry-run book on 2026-11-09: 20 positions held at 1/20 each. Switching to 40
-    keeps them as they are and fills the 20 new slots at 1/40 of equity."""
+def test_full_20_slot_book_grows_to_40_only_with_cash(tmp_path):
+    """The dry-run book on 2026-11-09: 20 positions at 1/20 each, fully invested. Switching
+    to 40 keeps them as they are; the new slots fill only as cash comes back, never on
+    margin. (Before 2026-11-23 the dry run filled them anyway and ran 147% invested.)"""
     first = [f"A{i:02d}" for i in range(20)]
     later = [f"B{i:02d}" for i in range(25)]
     bars, ds = _ranked_market(first + later)
@@ -986,34 +1023,47 @@ def test_full_20_slot_book_grows_to_40(tmp_path):
     st.pop("slots")                       # state files written before this change have no slots key
     E.save_state(b20.state_path, st)
 
-    # Next morning: 25 new candidates, book now 40 slots.
     d2 = NYSE.add(entry, 1)
     write_day(tmp_path / "filings", entry,
               [buy_filing(t, 100 + k, entry, price=price_on(bars, t, entry)) for k, t in enumerate(later)])
     b40 = book(tmp_path, bars, slots=40)
     r2 = b40.run(d2)
     assert any("slots changed from 20 to 40" in n for n in r2.notes)
-    bought = [o["ticker"] for o in r2.submitted]
-    assert len(bought) == 20 and set(bought) <= set(later)
     st = E.load_state(b40.state_path)
     assert st["slots"] == 40
-    assert len(E.live_positions(st)) == 40
-    eq = b40.equity(st, d2)
     for p in st["positions"]:
         if p["ticker"] in before:         # held positions untouched
             assert p["entry_order"]["qty"] == before[p["ticker"]]["qty"]
-            assert p["entry_order"]["client_id"] == before[p["ticker"]]["client_id"]
             assert p["status"] == "open"
-        elif p["status"] == "pending_entry":
-            assert p["entry_order"]["qty"] == math.floor(eq / 40 / p["signal_close"])
-            assert p["entry_order"]["qty"] * p["signal_close"] <= eq / 40
-    assert (b40.cfg.state_dir / "decisions.csv").read_text().count("no free slot") == 5
-    # A third morning: the note is not repeated, and a full 40-slot book buys nothing.
-    d3 = NYSE.add(d2, 1)
-    write_day(tmp_path / "filings", d2, [buy_filing("ZZZ", 999, d2, price=1)])
-    r3 = b40.run(d3)
-    assert not any("slots changed" in n for n in r3.notes)
-    assert not r3.submitted
+    # Only the rounding leftovers of the 20 buys were free: at most a sliver is bought.
+    spent = sum(p["entry_price"] * p["entry_qty"] for p in st["positions"] if p["status"] == "open")
+    pending = sum(p["signal_close"] * p["entry_order"]["qty"] for p in st["positions"]
+                  if p["status"] == "pending_entry")
+    assert spent + pending <= 100_000.0 + 1e-6
+    assert b40.cash(st) >= -1e-6
+    assert "no cash left" in (b40.cfg.state_dir / "decisions.csv").read_text()
+
+
+def test_new_buys_never_exceed_cash(tmp_path):
+    names = [f"T{i:02d}" for i in range(45)]
+    bars, ds = _ranked_market(names)
+    filed, entry = ds[320], ds[321]
+    write_day(tmp_path / "filings", filed,
+              [buy_filing(t, k + 1, filed, price=price_on(bars, t, filed)) for k, t in enumerate(names)])
+    b = new_book(tmp_path, bars, ds, filed, slots=40)
+    st = E.load_state(b.state_path)
+    st["start_cash"] = 10_000.0           # equity/40 = $250 a slot, but only $10k of cash
+    st["positions"].append({"id": "x", "ticker": "HELD", "status": "open", "entry_price": 1.0,
+                            "entry_qty": 9_000, "entry_session": ds[300].isoformat(),
+                            "exit_due": ds[400].isoformat(), "entry_order": {"qty": 9_000}})
+    E.save_state(b.state_path, st)
+    assert b.cash(st) == 1_000.0
+    r = b.run(entry)
+    st = E.load_state(b.state_path)
+    cost = sum(p["signal_close"] * p["entry_order"]["qty"] for p in st["positions"]
+               if p["status"] == "pending_entry")
+    assert 0 < cost <= 1_000.0 and r.submitted
+    assert "no cash left" in (b.cfg.state_dir / "decisions.csv").read_text()
 
 
 def test_report_defaults_to_20_slots_for_old_state(tmp_path):
