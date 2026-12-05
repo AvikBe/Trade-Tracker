@@ -85,6 +85,11 @@ def run(results, signals, events, prices, out: Path, shuffle_draws: int = CS.SHU
             .replace(" ", "-").replace(".", "")
         S.write_scored(folds, out / f"scored-{slug}.csv.gz", cfg)
 
+    # The checks below only ever look at shown buys (every setup has the cap floor), so
+    # hand them that subset: same numbers, a fraction of the memory per worker.
+    keep = [i for i, (x, s) in enumerate(zip(results, sigs))
+            if any(S.shown(x, s, c) for c in configs)]
+    results, sigs = [results[i] for i in keep], [sigs[i] for i in keep]
     for cfg in configs:
         stem = cfg.name.rsplit(",", 1)[0]
         if stem in SHUFFLED and shuffle_draws:

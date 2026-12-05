@@ -6,6 +6,7 @@ import random
 from dataclasses import replace
 from datetime import date as D
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -358,3 +359,31 @@ def test_cli_runs_from_a_cached_pool(world, tmp_path, monkeypatch, capsys):
                      "--cache", str(pkl), "--shuffles", "0", "--gates", "0"]) == 0
     assert (out / "report.md").exists()
     assert "shown with the cap floor" in capsys.readouterr().out
+
+
+def test_window_sums_keep_cents_next_to_huge_running_totals():
+    big = [(D(2016, 1, 4) + timedelta(days=i), 3.7e9) for i in range(30)]
+    s = SP._series(big + [(D(2024, 6, 3), 154810.59), (D(2024, 6, 4), 0.01)])
+    assert s.between(D(2024, 6, 1), D(2024, 6, 10)) == 154810.6
+
+
+def test_cfo_gate_followup_script_finds_the_planted_cfo_edge(world, tmp_path, monkeypatch):
+    import importlib.util
+    import pickle
+
+    from tradetracker.backtest import prices as bt_prices
+    rs, ss, evs, src = world
+    pkl = tmp_path / "pool.pkl"
+    pkl.write_bytes(pickle.dumps((rs, ss, evs)))
+    monkeypatch.setattr(bt_prices, "open_source", lambda path, conn: src)
+    path = Path(__file__).parents[1] / "scripts" / "cfo_gate_check.py"
+    spec = importlib.util.spec_from_file_location("cfo_gate_check", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = tmp_path / "gate.md"
+    assert mod.main(["--cache", str(pkl), "--prices", "P", "--out", str(out), "--draws", "20"]) == 0
+    text = out.read_text()
+    assert "## 20 days" in text and "## 60 days" in text and "| CFO |" in text
+    # The planted CFO edge clears the random gates.
+    row = next(line for line in text.splitlines() if line.startswith("| net mean |"))
+    assert float(row.split("|")[-2]) < 0.1

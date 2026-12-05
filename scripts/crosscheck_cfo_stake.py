@@ -266,7 +266,7 @@ def check_refit(run: Path, pool: pd.DataFrame, summary: dict):
         slug = name.replace(":", "").replace("+ ", "plus-").replace(",", "") \
             .replace(" ", "-").replace(".", "")
         scored = pd.read_csv(run / f"scored-{slug}.csv.gz", dtype={"issuer_cik": str},
-                             parse_dates=["entry", "exit"])
+                             parse_dates=["entry", "exit", "filing_date"])
         p = pool.copy()
         p["target"] = p[f"net_{h}"]
         p["exitd"] = p[f"exit_{h}"]
@@ -289,8 +289,11 @@ def check_refit(run: Path, pool: pd.DataFrame, summary: dict):
             heavy = (test.sold_dd >= HEAVY_MIN) & (test.sold_dd >= test.bought)
             test["above2"] = (test.score2 >= thr) & (~heavy if avoid else True)
             sy = scored[scored.year == y]
-            j = sy.merge(test[["filer_id", "ticker", "entry", "score2", "above2"]],
-                         on=["filer_id", "ticker", "entry"], how="left")
+            # One insider can file twice for the same entry (e.g. Thursday and Friday
+            # before a holiday), so the filing date is part of the key.
+            j = sy.merge(test[["filer_id", "ticker", "filing_date", "entry", "score2", "above2"]],
+                         on=["filer_id", "ticker", "filing_date", "entry"], how="left",
+                         validate="one_to_one")
             total += len(j)
             d = (j.score - j.score2).abs()
             worst = max(worst, float(d.max()))

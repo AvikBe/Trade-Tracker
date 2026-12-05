@@ -23,6 +23,7 @@ at least as much as insiders bought in the same window (net sellers).
 from __future__ import annotations
 
 import bisect
+import math
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
@@ -41,21 +42,20 @@ def issuer_key(issuer_cik: str | None, ticker: str | None) -> str | None:
 @dataclass
 class _Series:
     dates: list[date]
-    cum: list[float]           # cum[i] = sum of values[:i]
+    values: list[float]
 
     def between(self, lo: date, hi: date) -> float:
-        """Sum of values with lo < date <= hi."""
+        """Sum of values with lo < date <= hi. Summed exactly (fsum) rather than as a
+        difference of running totals: a 10% owner's running total of sales reaches tens
+        of billions, where the difference would lose cents."""
         a = bisect.bisect_right(self.dates, lo)
         b = bisect.bisect_right(self.dates, hi)
-        return self.cum[b] - self.cum[a]
+        return math.fsum(self.values[a:b])
 
 
 def _series(items: list[tuple[date, float]]) -> _Series:
     items.sort(key=lambda t: t[0])
-    cum = [0.0]
-    for _, v in items:
-        cum.append(cum[-1] + v)
-    return _Series([d for d, _ in items], cum)
+    return _Series([d for d, _ in items], [v for _, v in items])
 
 
 class SellBook:

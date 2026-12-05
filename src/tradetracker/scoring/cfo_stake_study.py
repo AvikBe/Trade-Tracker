@@ -23,8 +23,12 @@ Overfitting checks:
 
 from __future__ import annotations
 
+import gc
+import multiprocessing as mp
+import os
 import random
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 
 from .. import sell_pressure as SP
@@ -133,18 +137,41 @@ def shuffle_fields(results, signals, cfg: S.Config, fields: tuple[str, ...], rng
     return out
 
 
+_JOB = None      # (results, signals, prices, cfg, fields) for forked shuffle workers
+
+
+def _shuffle_draw(seed: int):
+    results, signals, prices, cfg, fields = _JOB
+    sh = shuffle_fields(results, signals, cfg, fields, random.Random(seed))
+    r, *_ = evaluate(results, sh, prices, cfg)
+    return r["mean"], r["books"][S.PORTFOLIO_SLOTS]["ir"], r["books"][BOOK_SLOTS]["ir"]
+
+
 def shuffle_check(results, signals, prices, cfg: S.Config, actual: dict,
                   comps: tuple[str, ...], draws: int = SHUFFLE_DRAWS, seed: int = 11):
     """The setup against itself with `comps`' inputs shuffled within year."""
     fields = tuple(f for c in comps for f in FIELDS[c])
-    rng = random.Random(seed)
-    means, irs20, irs40 = [], [], []
-    for _ in range(draws):
-        sh = shuffle_fields(results, signals, cfg, fields, rng)
-        r, *_ = evaluate(results, sh, prices, cfg)
-        means.append(r["mean"])
-        irs20.append(r["books"][S.PORTFOLIO_SLOTS]["ir"])
-        irs40.append(r["books"][BOOK_SLOTS]["ir"])
+    global _JOB
+    _JOB = (results, signals, prices, cfg, fields)
+    seeds = [seed * 100_003 + i for i in range(draws)]
+    workers = min(draws, int(os.environ.get("TT_WORKERS", 2)))
+    if workers > 1:
+        # Forked workers share the parent's memory until they write to it. Freezing the
+        # heap keeps the children's garbage collector from touching (and so copying)
+        # every object; a worker killed for memory raises instead of hanging.
+        gc.collect()
+        gc.freeze()
+        try:
+            with ProcessPoolExecutor(workers, mp_context=mp.get_context("fork")) as ex:
+                draws_out = list(ex.map(_shuffle_draw, seeds))
+        finally:
+            gc.unfreeze()
+    else:
+        draws_out = [_shuffle_draw(sd) for sd in seeds]
+    _JOB = None
+    means = [d[0] for d in draws_out]
+    irs20 = [d[1] for d in draws_out]
+    irs40 = [d[2] for d in draws_out]
 
     def p(vals, a):
         vals = [v for v in vals if v is not None]
