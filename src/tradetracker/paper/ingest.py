@@ -58,6 +58,10 @@ def index_url(d: date) -> str:
     return INDEX_URL.format(y=d.year, q=(d.month - 1) // 3 + 1, d=d.strftime("%Y%m%d"))
 
 
+def company_index_url(d: date) -> str:
+    return index_url(d).replace("/form.", "/company.")
+
+
 def parse_index(text: str, forms=FORMS) -> list[IndexEntry]:
     """Form 4 rows of a daily form index, one per accession.
 
@@ -66,7 +70,10 @@ def parse_index(text: str, forms=FORMS) -> list[IndexEntry]:
     """
     out: dict[str, IndexEntry] = {}
     started = False
+    form_col = 0            # form index: form type first; company index: after the name
     for line in text.splitlines():
+        if line.startswith("Company Name") and "Form Type" in line:
+            form_col = line.index("Form Type")
         if line.startswith("-----"):
             started = True
             continue
@@ -76,7 +83,14 @@ def parse_index(text: str, forms=FORMS) -> list[IndexEntry]:
         if len(parts) < 4 or not parts[-1].startswith("edgar/"):
             continue
         path, filed, cik = parts[-1], parts[-2], parts[-3]
-        form = line[:17].strip() or parts[0]
+        if form_col:
+            # Company names may run into the form column, so take the token(s) between
+            # the name and the CIK: the form type is what precedes the CIK.
+            head = line[:line.rindex(cik, 0, line.rindex(filed))].rstrip()
+            form = head[form_col:].strip() if len(head) > form_col and head[form_col - 1] == " " \
+                else head.split()[-1]
+        else:
+            form = line[:17].strip() or parts[0]
         if form not in forms or not filed.isdigit() or len(filed) != 8:
             continue
         e = IndexEntry(form, cik, date(int(filed[:4]), int(filed[4:6]), int(filed[6:])), path)
@@ -131,12 +145,18 @@ def fetch_day(client, d: date, cache: Path | None = None) -> dict | None:
         data = json.loads(path.read_text())
         if data.get("version") == CACHE_VERSION:
             return data
-    try:
-        text = client.get(index_url(d)).text
-    except httpx.HTTPStatusError as exc:
-        if exc.response.status_code in (403, 404):
-            return None        # not published yet (or no filings that day)
-        raise
+    text = None
+    for url in (index_url(d), company_index_url(d)):
+        # SEC sometimes posts the company index but not the form index (Dec 7-8, 2026):
+        # same filings, sorted by name, so it stands in.
+        try:
+            text = client.get(url).text
+            break
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+    if text is None:
+        return None            # not published yet (or no filings that day)
     entries = parse_index(text)
     counts = {"index_rows": len(entries), "parsed": 0, "errors": 0, "with_trades": 0}
     filings, errors = [], []

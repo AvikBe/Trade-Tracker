@@ -132,6 +132,45 @@ def test_fetch_day_caches_and_counts(tmp_path):
     assert not (tmp_path / "2026-10-14.json").exists()
 
 
+COMPANY_INDEX = (
+    "Description:           Daily Index of EDGAR Dissemination Feed by Company Name\n"
+    "Last Data Received:    Dec 7, 2026\n \n"
+    "Company Name                                                  Form Type   CIK         Date Filed  File Name\n"
+    + "-" * 140 + "\n"
+    "10x Genomics, Inc.                                            SCHEDULE 13G/A   1770787     20261207    edgar/data/1770787/0000080255-26-000749.txt\n"
+    "ACME CORP                                                     4                111         20261207    edgar/data/111/0000000111-26-000001.txt\n"
+    "Doe John                                                      4                222         20261207    edgar/data/111/0000000111-26-000001.txt\n"
+    "A VERY LONG COMPANY NAME THAT FILLS THE WHOLE NAME COLUMN INC 4/A              333         20261207    edgar/data/333/0000000333-26-000002.txt\n"
+    "BETA 4 HOLDINGS                                               10-Q             444         20261207    edgar/data/444/0000000444-26-000003.txt\n"
+)
+
+
+def test_parse_company_index():
+    """SEC posted company.20261207.idx but not form.20261207.idx: same rows, by name."""
+    rows = I.parse_index(COMPANY_INDEX)
+    assert [(r.form, r.accession) for r in rows] == [
+        ("4", "0000000111-26-000001"), ("4/A", "0000000333-26-000002")]
+    assert I.company_index_url(date(2026, 12, 7)).endswith("/2026/QTR4/company.20261207.idx")
+
+
+def test_fetch_day_falls_back_to_the_company_index(tmp_path):
+    ed = fake_day_edgar()
+    d = date(2026, 10, 13)
+    form = ed.pages.pop(I.index_url(d)).decode()
+    # Rebuild the same rows in the company layout: name (62 wide), form, CIK, date, path.
+    rows = []
+    for line in form.splitlines():
+        parts = line.split()
+        if line.startswith(("4 ", "4/A")) and parts[-1].startswith("edgar/"):
+            rows.append(f"{'SOME FILER':<62}{line[:17].strip():<17}{parts[-3]:<12}{parts[-2]:<12}{parts[-1]}")
+    ed.pages[I.company_index_url(d)] = ("Company Name" + " " * 50 + "Form Type   CIK\n" + "-" * 80
+                                        + "\n" + "\n".join(rows)).encode()
+    data = I.fetch_day(ed, d, tmp_path)
+    assert data["counts"] == {"index_rows": 5, "parsed": 5, "errors": 0, "with_trades": 5}
+    assert ed.calls[:2] == [I.index_url(d), I.company_index_url(d)]
+    assert I.fetch_day(FakeEdgar({}), date(2026, 10, 14)) is None      # neither index out yet
+
+
 def test_fetch_day_survives_a_bad_filing(tmp_path):
     data = I.fetch_day(fake_day_edgar(broken=True), date(2026, 10, 13), tmp_path)
     assert data["counts"]["errors"] == 1 and data["counts"]["parsed"] == 4
