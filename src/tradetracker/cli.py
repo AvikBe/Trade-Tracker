@@ -431,7 +431,8 @@ def cmd_paper_trade(args, settings):
                         shares_seed=Path(args.shares) if args.shares else None,
                         filings_cache=Path(args.filings) if args.filings else None,
                         slots=args.slots,
-                        skill_episodes=Path(args.skill_episodes) if args.skill_episodes else None)
+                        skill_episodes=Path(args.skill_episodes) if args.skill_episodes else None,
+                        horizon=args.horizon, only_roles=args.only_role)
     print(f"session {res.session or 'none (market closed)'}")
     for line in res.ingested + res.notes:
         print(f"  {line}")
@@ -614,6 +615,11 @@ def main(argv: list[str] | None = None) -> int:
     pt.add_argument("--skill-episodes",
                     help="episodes.csv.gz from tt skill-study: buy only insiders with a "
                     "positive 60-day record (the shadow book)")
+    pt.add_argument("--horizon", type=int, default=None,
+                    help="sessions each position is held (default 60, the paper model's)")
+    pt.add_argument("--only-role", action="append",
+                    help="buy only insiders with this role, e.g. CFO (repeatable; the CFO "
+                    "shadow book)")
     pt.add_argument("--slots", type=int, default=None,
                     help="book size: positions held at once, each 1/slots of equity (default 40)")
     pt.set_defaults(fn=cmd_paper_trade)

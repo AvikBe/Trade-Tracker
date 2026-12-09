@@ -69,6 +69,9 @@ class Config:
     start_cash: float = START_CASH
     max_late: int = MAX_LATE_SESSIONS
     skill_gate: object | None = None      # paper.skill_gate.SkillGate: shadow book only
+    # Shadow book only (avik, 2026-12-09, PR #14): buy only flagged buys by insiders with
+    # one of these roles, e.g. {"CFO"}. Others are logged as "role_filtered".
+    only_roles: frozenset[str] | None = None
 
 
 @dataclass
@@ -275,6 +278,9 @@ class Book:
                     d.flags.append(note)
                     if not ok:
                         d.status = "unproven_insider"
+                roles = self.cfg.only_roles
+                if roles is not None and d.status == "candidate" and le.event.role not in roles:
+                    d.status = "role_filtered"
             out.append(d)
         res.decisions = out
         return out

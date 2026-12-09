@@ -124,3 +124,84 @@ def test_cli_paper_trade_has_the_skill_flag():
     from tradetracker import cli
     with pytest.raises(SystemExit):
         cli.main(["paper-trade", "--help"])
+
+
+# ---------------------------------------------------------------- CFO shadow book (PR #14)
+
+
+def cfo_filing(ticker, filer, d, bars, role):
+    f = buy_filing(ticker, filer, d, price=price_on(bars, ticker, d))
+    f["role"] = role
+    return f
+
+
+def test_book_with_role_gate_buys_only_cfos_and_holds_20_sessions(tmp_path):
+    bars, ds = flat_market(["AAA", "BBB", "CCC"])
+    filed, entry = ds[320], ds[321]
+    write_day(tmp_path / "filings", filed, [
+        cfo_filing("AAA", 1, filed, bars, "CFO"),
+        cfo_filing("BBB", 2, filed, bars, "CEO"),
+        cfo_filing("CCC", 3, filed, bars, None),
+    ])
+    b = book(tmp_path, bars)
+    b.cfg.only_roles = frozenset({"CFO"})
+    b.cfg.horizon = 20
+    b.cfg.state_dir.mkdir(parents=True)
+    E.save_state(b.state_path, E.new_state("dry-run", 100_000.0, filed - timedelta(days=1)))
+    r = b.run(entry)
+    assert [d.ticker for d in r.candidates] == ["AAA"]
+    assert [o["ticker"] for o in r.submitted] == ["AAA"]
+    dec = (b.cfg.state_dir / "decisions.csv").read_text()
+    assert dec.count("role_filtered") == 2
+    b.run(ds[322])                    # the dry run fills the entry at the next run
+    (p,) = E.load_state(b.state_path)["positions"]
+    assert p["exit_due"] == E.exit_due(entry, 20).isoformat() == NYSE.add(entry, 19).isoformat()
+
+
+def test_role_gate_never_lets_a_below_cutoff_buy_through(tmp_path):
+    bars, ds = flat_market(["AAA"])
+    filed = ds[100]                  # only ~23% below the high: below the cutoff
+    write_day(tmp_path / "filings", filed, [cfo_filing("AAA", 1, filed, bars, "CFO")])
+    b = book(tmp_path, bars)
+    b.cfg.only_roles = frozenset({"CFO"})
+    b.cfg.state_dir.mkdir(parents=True)
+    E.save_state(b.state_path, E.new_state("dry-run", 100_000.0, filed - timedelta(days=1)))
+    r = b.run(ds[101])
+    assert r.candidates == [] and [d.status for d in r.decisions] == ["below_cutoff"]
+
+
+def test_twenty_day_model_is_the_same_flag_rule_as_the_paper_model():
+    """The study's 20-day CFO gate ran on the two-input 20-day model; it must flag what
+    the 60-day paper model flags (>= 45% below the high, no rise since the trade)."""
+    from pathlib import Path
+
+    from tradetracker.scoring import model as M
+    from test_scoring import sig
+    root = Path(__file__).parents[1] / "models"
+    m20 = M.Model.from_json((root / "two-inputs-20-days-cap-floor.json").read_text())
+    m60 = M.Model.from_json((root / "two-inputs-60-days-cap-floor.json").read_text())
+    for dd in (-0.7, -0.46, -0.45, -0.44, -0.3, -0.05):
+        for drift in (-0.2, -0.1, 0.0, 0.001, 0.05, None):
+            s = sig(drawdown=dd, drift=drift)
+            assert (m20.score(s) >= m20.threshold) == (m60.score(s) >= m60.threshold), (dd, drift)
+    # Unknown drawdown (0.3% of buys) differs: the 60-day model can flag it after a big
+    # drop since the trade, the 20-day model never does.
+    assert not any(m20.score(sig(drawdown=None, drift=d)) >= m20.threshold
+                   for d in (-0.2, -0.1, 0.0, None))
+
+
+def test_cli_paper_trade_passes_horizon_and_roles(monkeypatch, tmp_path):
+    from tradetracker import cli
+    from tradetracker.paper import run as R
+    got = {}
+    monkeypatch.setattr(R, "run", lambda *a, **kw: got.update(kw) or E.RunResult(None))
+    monkeypatch.setenv("EDGAR_USER_AGENT", "Test test@example.com")
+    assert cli.main(["paper-trade", "--state", str(tmp_path), "--model", "m.json",
+                     "--horizon", "20", "--only-role", "CFO"]) in (0, None)
+    assert got["horizon"] == 20 and got["only_roles"] == ["CFO"]
+
+
+def test_run_rejects_a_bad_horizon(tmp_path):
+    from tradetracker.paper import run as R
+    with pytest.raises(ValueError):
+        R.run(tmp_path, tmp_path / "m.json", "dry-run", "ua", horizon=0)
