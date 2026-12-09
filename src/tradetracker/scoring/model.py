@@ -106,6 +106,13 @@ COMPONENTS: dict[str, tuple] = {
         lambda s: _edges(s.skill_60, SKILL_EDGES[60], SKILL_LABELS[60], "no record"),
         SKILL_LABELS[60] + ["no record"],
     ),
+    # The correlation study's one standout role (PR #13): CFO buys against every other
+    # buy. Not in the phase 4 model: only the CFO setups name it. (The "role" component
+    # spreads the same signal over six buckets, which shrinkage flattens.)
+    "cfo": (
+        lambda s: "CFO" if s.role == "CFO" else "other",
+        ["CFO", "other"],
+    ),
 }
 # Phase 4's components: the default when a fit names none.
 BASE_COMPONENTS = ["role", "value", "stake", "cluster", "repeat", "drawdown", "track",
@@ -217,8 +224,13 @@ def top_mean(scores: list[float], ys: list[float], frac: float = TOP_FRACTION) -
 
 
 def fit(signals: list[Signals], ys: list[float], label: str = "",
-        components: list[str] | None = None, beta: float | None = None) -> Model:
-    """Fit bucket tables, weights and beta on training events (returns in `ys`)."""
+        components: list[str] | None = None, beta: float | None = None,
+        scale: dict[str, float] | None = None) -> Model:
+    """Fit bucket tables, weights and beta on training events (returns in `ys`).
+
+    `scale` multiplies fitted weights before beta and the cutoff are chosen, e.g.
+    {"drawdown": 0.5} halves the drawdown term's say in Q whatever the fit gave it.
+    """
     if len(signals) != len(ys) or not ys:
         raise ValueError("need one return per signal, and at least one")
     names = components or list(BASE_COMPONENTS)
@@ -239,8 +251,13 @@ def fit(signals: list[Signals], ys: list[float], label: str = "",
     X = [[tables[c][bucket(c, s)] for c in names] for s in signals]
     w = nnls(X, [v - overall for v in y], upper=1.0)
     weights = dict(zip(names, w))
+    for c, k in (scale or {}).items():
+        if c not in weights:
+            raise ValueError(f"scale names {c!r}, which is not a component")
+        weights[c] *= k
     m = Model(tables=tables, counts=counts, weights=weights, beta=0.0, overall=overall,
-              trained_on=label, n_train=len(y))
+              trained_on=label, n_train=len(y),
+              notes={"scale": dict(scale)} if scale else {})
 
     if beta is None:
         best = None

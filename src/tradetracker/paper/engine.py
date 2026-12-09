@@ -69,6 +69,9 @@ class Config:
     start_cash: float = START_CASH
     max_late: int = MAX_LATE_SESSIONS
     skill_gate: object | None = None      # paper.skill_gate.SkillGate: shadow book only
+    # Shadow book only (avik, 2026-12-09, PR #14): buy only flagged buys by insiders with
+    # one of these roles, e.g. {"CFO"}. Others are logged as "role_filtered".
+    only_roles: frozenset[str] | None = None
 
 
 @dataclass
@@ -275,6 +278,9 @@ class Book:
                     d.flags.append(note)
                     if not ok:
                         d.status = "unproven_insider"
+                roles = self.cfg.only_roles
+                if roles is not None and d.status == "candidate" and le.event.role not in roles:
+                    d.status = "role_filtered"
             out.append(d)
         res.decisions = out
         return out
@@ -289,6 +295,21 @@ class Book:
             elif p["status"] in ("open", "pending_exit"):
                 eq += p["entry_price"] * p["entry_qty"] * (mark(self.prices, p, session) or 0.0)
         return eq
+
+    def cash(self, state: dict) -> float:
+        """Cash left for new buys: no margin. Dry run: start cash plus realized P&L less the
+        cost of held and pending positions. Alpaca: the account's cash less pending buys."""
+        pending = sum((p.get("signal_close") or 0.0) * p["entry_order"]["qty"]
+                      for p in state["positions"] if p["status"] == "pending_entry")
+        if self.broker.kind != "dry-run":
+            return self.broker.cash() - pending
+        c = state["start_cash"]
+        for p in state["positions"]:
+            if p["status"] == "closed" and p.get("ret") is not None:
+                c += p["entry_price"] * p["entry_qty"] * p["ret"]
+            elif p["status"] in ("open", "pending_exit"):
+                c -= p["entry_price"] * p["entry_qty"]
+        return c - pending
 
     def _order(self, p: dict, leg: str, side: str, qty: int, tif: str, session: date,
                res: RunResult) -> None:
@@ -328,6 +349,7 @@ class Book:
         if not cands:
             return
         size = self.equity(state, session) / self.cfg.slots
+        cash = self.cash(state)
         for d in cands:
             if d.ticker in tickers:
                 actions[id(d)] = "already held"
@@ -335,9 +357,9 @@ class Book:
             if free <= 0:
                 actions[id(d)] = "no free slot"
                 continue
-            qty = math.floor(size / d.last_close) if d.last_close else 0
+            qty = math.floor(min(size, max(cash, 0.0)) / d.last_close) if d.last_close else 0
             if qty < 1:
-                actions[id(d)] = "price above one slot"
+                actions[id(d)] = "price above one slot" if cash >= size else "no cash left"
                 continue
             if not self.broker.tradable(d.ticker):
                 actions[id(d)] = "not tradable at the broker"
@@ -357,6 +379,7 @@ class Book:
                 p.update(status="not_filled", close_reason="buy rejected")
             else:
                 actions[id(d)] = f"buy {qty}"
+                cash -= qty * d.last_close
                 free -= 1
                 tickers.add(d.ticker)
             state["positions"].append(p)

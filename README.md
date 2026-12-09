@@ -339,6 +339,33 @@ are over and saved in `skill-live.csv`; k stays the study's.
 rebuilds the episodes, k and a sample of records with pandas from the run's event list,
 the history file and the raw bars, and checks the records are point in time.
 
+## CFO boost, stake size and an avoid filter (`tt cfo-stake-study`)
+
+After the correlation study (PR #13), `tt cfo-stake-study` adds its buy traits to the
+paper-traded two-input score: a `cfo` component (CFO buys against the rest), the
+existing `stake` component (buy size vs the insider's holdings), a weight scale that
+halves the drawdown term (`Config.scale`), and an "avoid" gate from
+`tradetracker.sell_pressure`: hide a buy when, in the 90 days before entry, insiders at
+the same company sold at least $100k (open market, no 10b5-1) while the stock was 24%+
+below its 52-week high, and at least as much as insiders bought there. Eight setups at 60
+and 20 days (`study.CFO_STAKE_VARIANTS`), all with the $50M floor, run with the same
+walk-forward and go-live criteria, within-year shuffles of the new inputs (40 reruns
+each, forked over `TT_WORKERS` processes, default 2), random-gate placebos for the avoid
+filter and a 40-slot book next to the 20-slot one.
+
+```sh
+tt cfo-stake-study --prices DIR --sic sic.csv --shares shares.csv --out results/cfo-stake \
+    [--cache pool.pkl] [--shuffles 40] [--gates 200]
+python scripts/crosscheck_cfo_stake.py --run results/cfo-stake --prices DIR [--db URL]
+python scripts/cfo_gate_check.py --cache pool.pkl --prices DIR --out cfo-gate.md
+```
+
+The cross-check re-sums every buy's sell pressure with pandas, recomputes sell drawdowns
+from the raw bars, compares issuer-day dollars with SQL on the trades table, refits every
+fold with scipy and rescores every buy. `cfo_gate_check.py` is a follow-up on one gate
+picked after the run (CFO buys among the flagged ones), with random-gate and 2015-2016
+checks. A full run takes about 35 minutes and 9 GB of memory with 3 workers.
+
 ## Tests
 
 ```sh

@@ -23,6 +23,8 @@ what scoring needs beyond them, each from data public before the event's entry:
 - `skill_20`, `skill_60`: the insider's shrunk mean excess return over SPY on earlier
   buy episodes at that hold, known before the filing date (see `tradetracker.skill`),
   with `skill_n*` known episodes, the raw mean and the hit rate. None without a record.
+- `sold_dd`, `sold_all`, `bought`: insider selling and buying at the same company in
+  the 90 days before entry (see `tradetracker.sell_pressure`), for the "avoid" filter.
 - `dollar_volume` and `drift` are the backtest's own (median over the 20 sessions
   before entry, and trade date to last close before entry).
 """
@@ -68,6 +70,12 @@ class Signals:
     skill_raw60: float | None = None
     skill_hit20: float | None = None
     skill_hit60: float | None = None
+    # Insider selling at the same company known before entry (see `sell_pressure`):
+    # dollars of discretionary sells filed in the window while the stock was beaten
+    # down, all discretionary sells, and insider buys (this one included). None: unknown.
+    sold_dd: float | None = None
+    sold_all: float | None = None
+    bought: float | None = None
 
     def skill(self, h: int) -> float | None:
         return self.skill_20 if h == 20 else self.skill_60 if h == 60 else None

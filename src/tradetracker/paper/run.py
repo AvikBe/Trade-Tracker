@@ -72,9 +72,12 @@ def make_broker(kind: str, prices):
 def run(state_dir: Path, model_path: Path, broker_kind: str, user_agent: str,
         today: date | None = None, shares_seed: Path | None = None,
         filings_cache: Path | None = None, slots: int | None = None,
-        skill_episodes: Path | None = None) -> engine.RunResult:
+        skill_episodes: Path | None = None, horizon: int | None = None,
+        only_roles: list[str] | None = None) -> engine.RunResult:
     if slots is not None and slots < 1:
         raise ValueError(f"slots must be at least 1, got {slots}")
+    if horizon is not None and horizon < 1:
+        raise ValueError(f"horizon must be at least 1 session, got {horizon}")
     today = today or engine.eastern_today()
     m = M.Model.from_json(model_path.read_text())
     edgar = EdgarClient(user_agent)
@@ -89,7 +92,8 @@ def run(state_dir: Path, model_path: Path, broker_kind: str, user_agent: str,
         gate = SkillGate.load(skill_episodes, state_dir, filings_cache or state_dir / "filings",
                               today, prices, tickers)
     cfg = engine.Config(state_dir=state_dir, model=m, slots=slots or engine.SLOTS,
-                        skill_gate=gate)
+                        horizon=horizon or engine.HORIZON, skill_gate=gate,
+                        only_roles=frozenset(only_roles) if only_roles else None)
     book = engine.Book(cfg, broker, prices, edgar=edgar, shares=shares, tickers=tickers,
                        filings_cache=filings_cache or state_dir / "filings")
     res = book.run(today)
