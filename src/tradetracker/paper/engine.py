@@ -240,6 +240,12 @@ class Book:
                 d += timedelta(days=1)
                 continue
             data = ingest.fetch_day(self.edgar, d, self.filings_cache)
+            if data is None and self._closed_day(d, today):
+                res.notes.append(f"EDGAR has no index for {d} but has one for a later day: "
+                                 "SEC was closed, skipped")
+                state["last_index_day"] = d.isoformat()
+                d += timedelta(days=1)
+                continue
             if data is None:
                 res.waiting_for = d.isoformat()
                 res.notes.append(f"EDGAR's index for {d} isn't out yet; will retry next run")
@@ -253,6 +259,17 @@ class Book:
             state["last_index_day"] = d.isoformat()
             d += timedelta(days=1)
         return events
+
+    def _closed_day(self, d: date, today: date) -> bool:
+        """A day with no index while a later business day's index is out was an
+        unscheduled SEC closure (e.g. Dec 24, 2026, closed by executive order), so
+        no index will ever come for it."""
+        e = d + timedelta(days=1)
+        while e < today:
+            if SEC.is_business_day(e) and ingest.index_out(self.edgar, e):
+                return True
+            e += timedelta(days=1)
+        return False
 
     # ----------------------------------------------------------- decide and trade
 

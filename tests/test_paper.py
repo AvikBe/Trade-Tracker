@@ -1130,3 +1130,29 @@ def test_cli_passes_slots(monkeypatch, tmp_path):
 def test_run_rejects_bad_slots(tmp_path):
     with pytest.raises(ValueError):
         RUN.run(tmp_path, tmp_path / "m.json", "dry-run", "Test t@example.com", slots=0)
+
+
+def test_book_skips_a_day_sec_closed_without_notice(tmp_path):
+    # Dec 24, 2026: SEC closed by executive order, so no index ever comes for it, and the
+    # federal calendar doesn't know. Once a later day's index is out, skip it.
+    bars, ds = flat_market(["AAA"])
+    closed = next(d for d in ds if d.weekday() == 1 and ds.index(d) > 300)   # a Tuesday
+    nxt = closed + timedelta(days=1)
+    write_day(tmp_path / "filings", nxt, [buy_filing("AAA", 1, nxt, price=price_on(bars, "AAA", nxt))])
+    b = new_book(tmp_path, bars, ds, closed)
+    # Before the next day's index is out, it waits (it can't tell a closure from a delay).
+    r = b.run(nxt)
+    assert r.waiting_for == closed.isoformat()
+    # Once EDGAR has the next day's index, the closed day is skipped.
+    b.edgar = FakeEdgar({I.index_url(nxt): b"x"})
+    r = b.run(NYSE.add(nxt, 1))
+    assert r.waiting_for is None
+    assert any("SEC was closed" in n for n in r.notes)
+    assert [d.ticker for d in r.candidates] == ["AAA"]
+    assert E.load_state(b.state_path)["last_index_day"] == nxt.isoformat()
+
+
+def test_index_out():
+    d = date(2026, 12, 28)
+    assert not I.index_out(FakeEdgar({}), d)
+    assert I.index_out(FakeEdgar({I.company_index_url(d): b"x"}), d)

@@ -135,6 +135,18 @@ def _filing_json(f: ParsedFiling) -> dict:
     }
 
 
+def index_out(client, d: date) -> bool:
+    """Whether EDGAR has posted either daily index for d."""
+    for url in (index_url(d), company_index_url(d)):
+        try:
+            client.get(url)
+            return True
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code not in (403, 404):
+                raise
+    return False
+
+
 def fetch_day(client, d: date, cache: Path | None = None) -> dict | None:
     """The day's Form 4 filings with open-market lines, or None if its index isn't out.
 
