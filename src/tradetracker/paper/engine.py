@@ -263,7 +263,10 @@ class Book:
     def _closed_day(self, d: date, today: date) -> bool:
         """A day with no index while a later business day's index is out was an
         unscheduled SEC closure (e.g. Dec 24, 2026, closed by executive order), so
-        no index will ever come for it."""
+        no index will ever come for it. Full-text search must also show no Form 4s
+        that day, so an index that is merely late (Dec 29, 2026) is never skipped."""
+        if ingest.form4_count(self.edgar, d) != 0:
+            return False
         e = d + timedelta(days=1)
         while e < today:
             if SEC.is_business_day(e) and ingest.index_out(self.edgar, e):

@@ -1144,7 +1144,14 @@ def test_book_skips_a_day_sec_closed_without_notice(tmp_path):
     r = b.run(nxt)
     assert r.waiting_for == closed.isoformat()
     # Once EDGAR has the next day's index, the closed day is skipped.
-    b.edgar = FakeEdgar({I.index_url(nxt): b"x"})
+    fts = I.FTS_URL.format(d=closed.isoformat())
+    # A later index alone isn't enough: full-text search still lists filings that day,
+    # so its index is only late.
+    b.edgar = FakeEdgar({I.index_url(nxt): b"x", fts: b'{"hits": {"total": {"value": 375}}}'})
+    assert b.run(NYSE.add(nxt, 1)).waiting_for == closed.isoformat()
+    b.edgar = FakeEdgar({I.index_url(nxt): b"x"})          # search unreachable: wait too
+    assert b.run(NYSE.add(nxt, 1)).waiting_for == closed.isoformat()
+    b.edgar = FakeEdgar({I.index_url(nxt): b"x", fts: b'{"hits": {"total": {"value": 0}}}'})
     r = b.run(NYSE.add(nxt, 1))
     assert r.waiting_for is None
     assert any("SEC was closed" in n for n in r.notes)

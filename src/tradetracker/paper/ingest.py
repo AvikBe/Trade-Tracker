@@ -147,6 +147,18 @@ def index_out(client, d: date) -> bool:
     return False
 
 
+FTS_URL = ("https://efts.sec.gov/LATEST/search-index?q=%22%22&forms=4"
+           "&dateRange=custom&startdt={d}&enddt={d}")
+
+
+def form4_count(client, d: date) -> int | None:
+    """How many Form 4s EDGAR full-text search has for filing date d (None if unknown)."""
+    try:
+        return int(client.get(FTS_URL.format(d=d.isoformat())).json()["hits"]["total"]["value"])
+    except Exception:
+        return None
+
+
 def fetch_day(client, d: date, cache: Path | None = None) -> dict | None:
     """The day's Form 4 filings with open-market lines, or None if its index isn't out.
 
